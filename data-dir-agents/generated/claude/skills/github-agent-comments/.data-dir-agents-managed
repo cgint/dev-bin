@@ -1,0 +1,4 @@
+owner=data-dir-agents
+deployment=claude
+skill=github-agent-comments
+schema=1

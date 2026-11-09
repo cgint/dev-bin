@@ -64,6 +64,7 @@ Skills tied to specific development methodologies.
 | `openspec-propose` | Propose a new change with design artifacts |
 | `openspec-archive-change` | Archive a completed OpenSpec change |
 | `python-uv-discipline` | Preserve `uv` Python command discipline in uv-based projects |
+| `github-agent-comments` | 🤖 marker convention + wait-for-reply watcher for agent↔user conversation on GitHub issues/PRs |
 
 ### Utility & tooling
 General-purpose helper skills.
