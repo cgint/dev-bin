@@ -15,12 +15,114 @@ import re
 import shutil
 import subprocess
 import time
+import tempfile
+import shlex
 from pathlib import Path
 from collections import Counter
 from io import BytesIO
 from google import genai
 from google.genai.types import GenerateContentConfig, Modality
 from PIL import Image
+
+
+def _strip_unquoted_comment(raw):
+    in_single = False
+    in_double = False
+    escaped = False
+    for idx, ch in enumerate(raw):
+        if escaped:
+            escaped = False
+            continue
+        if ch == '\\' and not in_single:
+            escaped = True
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif ch == '#' and not in_single and not in_double:
+            if idx == 0 or raw[idx - 1].isspace():
+                return raw[:idx]
+    return raw
+
+
+def parse_env_keys(text):
+    values = {}
+    for line in text.splitlines():
+        match = re.match(r'^\s*(?:export\s+)?(GEMINI_API_KEY|GOOGLE_API_KEY)\s*=\s*(.*)$', line)
+        if not match:
+            continue
+        name = match.group(1)
+        raw_val = _strip_unquoted_comment(match.group(2)).strip()
+        if not raw_val:
+            values.pop(name, None)
+            continue
+        try:
+            lexer = shlex.shlex(raw_val, posix=True)
+            lexer.whitespace_split = True
+            lexer.commenters = ''
+            parts = list(lexer)
+            if len(parts) == 1:
+                if parts[0]:
+                    values[name] = parts[0]
+                else:
+                    values.pop(name, None)
+        except ValueError:
+            continue
+    return values
+
+
+def resolve_backend(env, env_file, home):
+    mode = env.get('GENAI_BACKEND', 'auto')
+    if mode not in ('auto', 'vertex', 'api'):
+        raise ValueError('GENAI_BACKEND must be auto, vertex, or api')
+    key = env.get('GEMINI_API_KEY') or env.get('GOOGLE_API_KEY')
+    def api_key():
+        if key:
+            return key
+        try:
+            values = parse_env_keys(env_file.read_text(encoding='utf-8'))
+        except FileNotFoundError:
+            values = {}
+        return values.get('GEMINI_API_KEY') or values.get('GOOGLE_API_KEY')
+    if mode == 'vertex':
+        return 'vertex', 'explicit selection', None
+    if mode == 'auto':
+        # Vertex-first deliberately preserves Mac behavior unlike genai_image_gen.py.
+        credentials = env.get('GOOGLE_APPLICATION_CREDENTIALS')
+        if credentials:
+            if not Path(credentials).is_file():
+                raise ValueError('GOOGLE_APPLICATION_CREDENTIALS does not point to an existing file')
+            return 'vertex', 'GOOGLE_APPLICATION_CREDENTIALS', None
+        config = Path(env.get('CLOUDSDK_CONFIG') or home / '.config/gcloud').expanduser()
+        if (config / 'application_default_credentials.json').is_file():
+            return 'vertex', 'application default credentials', None
+    selected_key = api_key()
+    if selected_key:
+        return 'api', 'explicit selection' if mode == 'api' else 'API key available', selected_key
+    raise ValueError('No credentials available for selected backend')
+
+
+def is_permanent_quota_error(exc):
+    message = str(exc).lower()
+    billing_disabled = bool(
+        re.search(r'\b(?:billing_not_active|billing\s+(?:disabled|is\s+not\s+enabled)|enable\s+billing)\b', message)
+    )
+    zero_limit = bool(re.search(r'limit["\']?\s*[:=]\s*["\']?0(?:\.0+)?(?![0-9.])', message))
+    return billing_disabled or zero_limit
+
+
+def format_safe_error(exc, secret=None):
+    code = getattr(exc, 'code', None) or getattr(exc, 'status_code', None)
+    kind = type(exc).__name__
+    prefix = f'{kind} (status {code})' if code is not None else kind
+    if is_permanent_quota_error(exc):
+        return f'{prefix}: permanent quota or billing error'
+    if _is_rate_limit_error(exc):
+        return f'{prefix}: rate limit exhausted (429)'
+    if secret and secret in str(exc):
+        return f'{prefix}: request failed (credential redacted)'
+    return f'{prefix}: request failed'
 
 
 
@@ -96,7 +198,7 @@ def extract_article_info(article_file):
     description = desc_match.group(1)
     
     # Extract content between content: ` and `
-    content_match = re.search(r'content:\s*`(.*?)`', content, re.DOTALL)
+    content_match = re.search(r'content:\s*`((?:\\.|[^`\\])*)`', content, re.DOTALL)
     if not content_match:
         print("Section 'content' not found!")
         sys.exit(1)
@@ -206,11 +308,22 @@ def call_genai_api(prompt, number_of_images=1):
     max_retries = 5
     delay_between_images = 8  # seconds, to smooth traffic and avoid RPM limits
 
-    # Unset API keys to force Vertex AI usage
-    os.environ.pop("GOOGLE_API_KEY", None)
-    os.environ.pop("GEMINI_API_KEY", None)
-
-    client = genai.Client(project=project_id, location=location, vertexai=True)
+    try:
+        backend, reason, key = resolve_backend(os.environ, Path(__file__).resolve().parent / '.env', Path.home())
+    except (ValueError, OSError) as exc:
+        print(f'Credential configuration error: {exc}', file=sys.stderr)
+        sys.exit(1)
+    print(f'Backend: {backend} ({reason})')
+    try:
+        if backend == 'vertex':
+            os.environ.pop('GOOGLE_API_KEY', None)
+            os.environ.pop('GEMINI_API_KEY', None)
+            client = genai.Client(project=project_id, location=location, vertexai=True)
+        else:
+            client = genai.Client(api_key=key, vertexai=False)
+    except Exception as exc:
+        print(f"Error initializing GenAI client: {format_safe_error(exc, key)}", file=sys.stderr)
+        sys.exit(1)
 
     print(f"Generating {number_of_images} image(s) using model: {model}...")
 
@@ -233,12 +346,12 @@ def call_genai_api(prompt, number_of_images=1):
                 responses.append(response)
                 break
             except Exception as e:
-                if _is_rate_limit_error(e) and attempt < max_retries - 1:
+                if _is_rate_limit_error(e) and not is_permanent_quota_error(e) and attempt < max_retries - 1:
                     wait = min(60, (2 ** attempt) * 2)  # 2, 4, 8, 16, 32 sec
                     print(f"Rate limited (429). Retry {attempt+1}/{max_retries} in {wait}s...")
                     time.sleep(wait)
                 else:
-                    print(f"Error calling GenAI API: {e}")
+                    print(f"Error calling GenAI API: {format_safe_error(e, key)}", file=sys.stderr)
                     sys.exit(1)
 
     return responses
@@ -251,7 +364,7 @@ def process_genai_responses(responses, temp_dir):
     print("Processing GenAI response objects...")
     
     for i, response in enumerate(responses, 1):
-        temp_file = temp_dir / f"raw_{i}.png"
+        temp_file = temp_dir / f"raw_{images_saved + 1}.png"
         
         try:
             # Extract image from GenAI response
@@ -374,6 +487,7 @@ def create_teaser_image(images_saved, temp_dir, static_dir, image_processor, web
                 print(f"Created teaser WebP: {teaser_file}")
             except subprocess.CalledProcessError as e:
                 print(f"Error creating teaser: {e}")
+                raise
         
         elif webp_converter != "none":
             resized_file = temp_dir / "resized_1.png"
@@ -391,12 +505,13 @@ def create_teaser_image(images_saved, temp_dir, static_dir, image_processor, web
                         print(f"Created teaser WebP: {teaser_file}")
                 except subprocess.CalledProcessError as e:
                     print(f"Error creating teaser: {e}")
+                    raise
             else:
-                print("Skipping teaser WebP creation due to missing resized image")
+                raise RuntimeError("Missing resized image for teaser")
         else:
-            print("Skipping teaser WebP creation due to missing tools")
+            raise RuntimeError("Missing tools for teaser creation")
     else:
-        print("No images were generated, skipping teaser creation")
+        raise RuntimeError("No images were generated")
 
 
 def handle_prompt_mode(prompt, target_color="#586e58"):
@@ -412,17 +527,17 @@ def handle_prompt_mode(prompt, target_color="#586e58"):
     responses = call_genai_api(prompt, 1)
     
     # Create temp directory for processing
-    temp_dir = Path("temp_prompt_generation")
-    temp_dir.mkdir(exist_ok=True)
-    
-    # Process GenAI responses and save them
-    images_saved = process_genai_responses(responses, temp_dir)
-    
-    if images_saved > 0:
+    temp_dir = Path(tempfile.mkdtemp(prefix='.tmp_logo_', dir=Path.cwd()))
+    try:
+        # Process GenAI responses and save them
+        images_saved = process_genai_responses(responses, temp_dir)
+        if not images_saved:
+            raise RuntimeError('No images were generated')
+
         # Process the image and save as output.png
         raw_file = temp_dir / "raw_1.png"
         output_file = Path("output.png")
-        
+
         if image_processor == "imagemagick":
             try:
                 subprocess.run([
@@ -436,7 +551,7 @@ def handle_prompt_mode(prompt, target_color="#586e58"):
                 # Fallback: just copy the raw file
                 shutil.copy2(raw_file, output_file)
                 print(f"Copied raw image to: {output_file}")
-        
+
         elif image_processor == "sips":
             try:
                 # Copy and resize using sips
@@ -451,15 +566,14 @@ def handle_prompt_mode(prompt, target_color="#586e58"):
                 # Fallback: just copy the raw file
                 shutil.copy2(raw_file, output_file)
                 print(f"Copied raw image to: {output_file}")
-        
+
         else:
             # No image processing tools, just copy raw file
             shutil.copy2(raw_file, output_file)
             print(f"Copied raw image to: {output_file}")
             print("No image processing tools found. Image saved as-is.")
-    
-    # Clean up temp directory
-    shutil.rmtree(temp_dir)
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
     print("Cleaned up temporary files")
     
     print("Direct prompt generation complete. Image saved as output.png")
@@ -524,21 +638,19 @@ def main():
     static_dir.mkdir(parents=True, exist_ok=True)
     print(f"Created directory: {static_dir}")
     
-    temp_dir = static_dir / "temp"
-    temp_dir.mkdir(exist_ok=True)
-    
-    # Process GenAI responses and save them
-    images_saved = process_genai_responses(responses, temp_dir)
-    
-    if images_saved > 0:
+    temp_dir = Path(tempfile.mkdtemp(prefix='.tmp_logo_', dir=static_dir))
+    try:
+        images_saved = process_genai_responses(responses, temp_dir)
+        if not images_saved:
+            raise RuntimeError('No images were generated')
         # Post-process images
         post_process_images(images_saved, temp_dir, static_dir, image_processor, webp_converter, target_color)
         
         # Create teaser image
         create_teaser_image(images_saved, temp_dir, static_dir, image_processor, webp_converter, target_color)
     
-    # Clean up temp directory
-    shutil.rmtree(temp_dir)
+    finally:
+        shutil.rmtree(temp_dir)
     print("Cleaned up temporary files")
     
     print(f"Logo generation complete. {images_saved} images saved to {static_dir}")

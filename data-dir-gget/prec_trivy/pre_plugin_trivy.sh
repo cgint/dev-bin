@@ -11,6 +11,7 @@ TRIVY_CACHE_VOLUME="trivy-db-cache"
 
 docker pull "$TRIVY_IMAGE"
 
+set +e
 docker run --rm \
     -v "$PWD:/work" \
     -w /work \
@@ -23,11 +24,11 @@ docker run --rm \
     --format json \
     --output /work/.scan-results/trivy.json \
     . 2>&1
-
 trivy_status=$?
+set -e
 
-if [ $trivy_status -ne 0 ]; then
-    echo "Plugin $PLUGIN_NAME failed with status $trivy_status" >&2
+if [ "$trivy_status" -ne 0 ]; then
+    echo "Plugin $PLUGIN_NAME reported status $trivy_status" >&2
 fi
 
-exit $trivy_status
+exit "$trivy_status"
