@@ -1,4 +1,4 @@
 owner=data-dir-agents
-deployment=pi-agent-profiles/default
+deployment=codex
 skill=github-agent-comments
 schema=1
