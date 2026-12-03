@@ -6,7 +6,7 @@
 # requires-python = ">=3.12"
 # ///
 """
-High-quality audio transcription using Google Gemini API (gemini-3.8-flash, gemini-3.5-flash-lite, gemini-2.5-pro).
+High-quality audio transcription using Google Gemini API (default: gemini-4-hydrogen; also gemini-4-carbon, gemini-4-neon, gemini-3.8-flash, gemini-3.5-flash-lite, gemini-2.5-pro).
 Handles large audio files (MP3, M4A, WAV, etc.) by converting and splitting when needed, then uploading to Gemini Files API.
 """
 
@@ -227,8 +227,17 @@ def build_thinking_config(model_name: str) -> genai_types.ThinkingConfig:
         `thinking_level="MINIMAL"` is used.
     - Gemini 2.5 Flash / Flash-Lite models (gemini-2.5-flash, gemini-2.5-flash-lite):
         Support `thinking_budget: 0` to disable thinking.
+    - Gemini 4.x models (gemini-4-hydrogen, gemini-4-carbon, gemini-4-neon):
+        Use `thinking_level` (low / medium / high / xhigh); there is no budget
+        parameter. `thinking_level="LOW"` is used to minimize reasoning
+        overhead and latency for transcription tasks.
     """
-    if "3.8" in model_name:
+    if "gemini-4" in model_name:
+        return genai_types.ThinkingConfig(
+            thinking_level="LOW",
+            include_thoughts=False
+        )
+    elif "3.8" in model_name:
         return genai_types.ThinkingConfig(
             thinking_budget=0,
             include_thoughts=False
@@ -302,7 +311,7 @@ class UploadCache:
 class GeminiAudioTranscriber:
     """High-quality audio transcription using Gemini"""
     
-    def __init__(self, api_key: Optional[str] = None, model_name: str = "gemini-3.8-flash"):
+    def __init__(self, api_key: Optional[str] = None, model_name: str = "gemini-4-hydrogen"):
         """Initialize the transcriber with API key."""
         self.api_key = api_key or os.getenv('GEMINI_API_KEY')
         if not self.api_key:
@@ -341,6 +350,24 @@ class GeminiAudioTranscriber:
         # Pricing for cost estimation (USD per 1M tokens)
         # Sources: https://ai.google.dev/pricing & https://cloud.google.com/vertex-ai/generative-ai/pricing
         self.pricing = {
+            "gemini-4-hydrogen": {
+                "input_price_per_million": 1.50,
+                "input_price_per_million_high": 1.50,
+                "output_price_per_million": 7.50,
+                "output_price_per_million_high": 7.50,
+            },
+            "gemini-4-carbon": {
+                "input_price_per_million": 4.00,
+                "input_price_per_million_high": 4.00,
+                "output_price_per_million": 20.00,
+                "output_price_per_million_high": 20.00,
+            },
+            "gemini-4-neon": {
+                "input_price_per_million": 3.00,
+                "input_price_per_million_high": 3.00,
+                "output_price_per_million": 15.00,
+                "output_price_per_million_high": 15.00,
+            },
             "gemini-3.5-flash-lite": {
                 "input_price_per_million": 0.50,
                 "input_price_per_million_high": 0.50,
@@ -796,8 +823,11 @@ def main() -> None:
     parser.add_argument("file", help="Audio file to transcribe (e.g., .mp3, .m4a)")
     parser.add_argument(
         "--model",
-        default="gemini-3.8-flash",
+        default="gemini-4-hydrogen",
         choices=[
+            "gemini-4-hydrogen",
+            "gemini-4-carbon",
+            "gemini-4-neon",
             "gemini-3.5-flash-lite",
             "gemini-3.8-flash",
             "gemini-3.1-flash-lite",
@@ -805,7 +835,7 @@ def main() -> None:
             "gemini-2.5-flash-lite",
             "gemini-2.5-pro",
         ],
-        help="Gemini model to use for transcription (default: gemini-3.8-flash).",
+        help="Gemini model to use for transcription (default: gemini-4-hydrogen).",
     )
     parser.add_argument(
         "--reuse-remote-uploads",
