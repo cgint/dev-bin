@@ -8,6 +8,7 @@ skills = [
   "gemini-model-rules",
   "gemini-model-rules-extreme",
   "sub-agent-handoff",
+  "firstmate",
   "my-tools-toolbox",
   "google-workspace-cli",
   "openspec-apply-change",

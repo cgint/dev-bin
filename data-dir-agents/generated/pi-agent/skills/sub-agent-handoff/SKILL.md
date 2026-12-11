@@ -7,6 +7,8 @@ description: Delegating bounded work to sub-agents, handoff with explicit contex
 
 Use this skill when delegating bounded work to a sub-agent that **cannot see** the lead agent’s chat history or previous sub-agent runs.
 
+This skill is standalone and tool-agnostic; when a specific sub-agent runtime extension is active (e.g., Herdr), also follow that runtime's handoff and supervision skills.
+
 ## Core principle
 
 **No hidden context.** A sub-agent only knows what you explicitly provide in the handoff brief.
@@ -80,7 +82,10 @@ Because the sub-agent can’t see your history, include:
 - **Starting points**
   - key files to open first
   - keywords/symbols to search
-- **Stop rules**
+  - concrete starting evidence: paste the actual excerpts, command output, or error text the worker needs — not second-hand summaries
+- **Stop rules and forbidden commands**
+  - explicit stop triggers (e.g., required check fails, scope drift, evidence contradicts the brief, permissions missing)
+  - forbidden commands/operations (e.g., `rm -rf`, commits, pushes, secret access)
   - when uncertain or blocked: stop and report (don’t improvise)
 
 ## Handoff brief (copy/paste template)
@@ -111,6 +116,8 @@ Provide this block verbatim (fill in placeholders). Keep it short but complete.
   - Do not refactor unrelated code
   - Do not change files outside **Allowed paths**
   - Do not perform destructive ops (e.g. `rm -rf`)
+  - Do not commit, push, or run sudo unless explicitly permitted
+- **Stop triggers:** stop and report instead of improvising when <e.g. a required check fails, the scope drifts, evidence contradicts this brief, or a permission is missing>
 - **Situation summary (context you can’t infer):**
   - <3–6 bullets>
 - **Relevant evidence (paste or point to file):**
