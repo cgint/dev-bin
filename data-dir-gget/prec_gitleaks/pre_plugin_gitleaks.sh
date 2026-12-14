@@ -56,7 +56,10 @@ if grep -qE "not a git repository|fatal: not a git" "$OUT"; then
     rm -f "$OUT"
     exit 2
 fi
-if [ "$gitleaks_status" -eq 0 ] && grep -qE "0 commits scanned" "$OUT"; then
+# The digit boundary keeps the guard on the whole number: an unbounded
+# "0 commits scanned" also matches the trailing 0 of e.g. "5810 commits
+# scanned" and falsely flags clean scans (2026-12-14).
+if [ "$gitleaks_status" -eq 0 ] && grep -qE "(^|[^0-9])0 commits scanned" "$OUT"; then
     echo "ERROR: gitleaks scanned 0 commits — the scan is vacuous, not clean." >&2
     rm -f "$OUT"
     exit 2
