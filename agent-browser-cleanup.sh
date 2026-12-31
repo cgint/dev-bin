@@ -168,6 +168,10 @@ list_processes_with_user_data_dir() {
   # itself (its cmdline contains the needle), reporting a phantom count of 1.
   for pid in $(pgrep -f -- "$needle" 2>/dev/null || true); do
     [ "$pid" = "$$" ] && continue
+    # Skip shells whose cmdline merely mentions the needle (e.g. a test harness).
+    case "$(ps -o comm= -p "$pid" 2>/dev/null | tr -d ' ')" in
+      bash|sh|zsh|dash) continue ;;
+    esac
     printf '%s\n' "$pid"
   done
 }
