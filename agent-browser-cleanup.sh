@@ -2,7 +2,7 @@
 
 set -euo pipefail
 
-SESSION_DIR="${HOME}/.agent-browser"
+SESSION_DIR="${AGENT_BROWSER_SESSION_DIR:-}"
 MINUTES=60
 DRY_RUN=false
 INCLUDE_DEFAULT=false
@@ -22,7 +22,7 @@ Usage: agent-browser-cleanup.sh [options]
 Safely clean up stale agent-browser sessions and their headless Chromium children.
 
 Default behavior:
-- inspect ~/.agent-browser/*.pid
+- inspect session *.pid files (runtime dir, e.g. $XDG_RUNTIME_DIR/agent-browser, falling back to ~/.agent-browser)
 - close sessions whose daemon process age is >= 60 minutes
 - skip the "default" session unless explicitly included
 - do not force-kill processes unless requested
@@ -372,15 +372,47 @@ if ! [[ "$MINUTES" =~ ^[0-9]+$ ]]; then
   exit 2
 fi
 
+# Current agent-browser writes session state to the XDG runtime dir
+# (e.g. /run/user/<uid>/agent-browser), not ~/.agent-browser.
+if [ -z "$SESSION_DIR" ]; then
+  for candidate in "${XDG_RUNTIME_DIR:-}/agent-browser" "/run/user/$(id -u)/agent-browser" "${HOME}/.agent-browser"; do
+    if [ -n "$candidate" ] && [ -d "$candidate" ]; then
+      SESSION_DIR="$candidate"
+      break
+    fi
+  done
+  SESSION_DIR="${SESSION_DIR:-${HOME}/.agent-browser}"
+fi
+
 if [ ! -d "$SESSION_DIR" ]; then
   log "No agent-browser session dir found: $SESSION_DIR"
   exit 0
 fi
 
+# agent-browser is often installed via npm/bun, off the PATH of non-interactive shells.
+for candidate_bin_dir in "${HOME}/.npm-global/bin" "${HOME}/.bun/bin" "${HOME}/.local/bin"; do
+  if [ -x "${candidate_bin_dir}/agent-browser" ]; then
+    case ":${PATH}:" in
+      *":${candidate_bin_dir}:"*) ;;
+      *) PATH="${candidate_bin_dir}:${PATH}" ;;
+    esac
+  fi
+done
+export PATH
+
 if ! command -v agent-browser >/dev/null 2>&1; then
   echo "agent-browser is not installed or not on PATH" >&2
   exit 2
 fi
+
+# Remove a session's pid/sock plus companion state files written by current agent-browser.
+remove_session_files() {
+  local session_name="$1"
+  local ext
+  for ext in pid sock config engine stream target version; do
+    rm -f "${SESSION_DIR}/${session_name}.${ext}"
+  done
+}
 
 threshold_seconds=$((MINUTES * 60))
 found_any=false
@@ -427,8 +459,7 @@ for pid_file in "${session_pid_files[@]}"; do
         log "DRY   would remove $pid_file"
         [ -e "$sock_file" ] && log "DRY   would remove $sock_file"
       else
-        rm -f "$pid_file"
-        [ -e "$sock_file" ] && rm -f "$sock_file"
+        remove_session_files "$session_name"
         stale_files_removed=$((stale_files_removed + 1))
         log "OK    removed stale files for $session_name"
       fi
@@ -549,8 +580,7 @@ for pid_file in "${session_pid_files[@]}"; do
     log "OK    $session_name closed"
     closed_count=$((closed_count + 1))
     if [ "$PRUNE_STALE_FILES" = true ]; then
-      [ -e "$pid_file" ] && rm -f "$pid_file"
-      [ -e "$sock_file" ] && rm -f "$sock_file"
+      remove_session_files "$session_name"
     fi
   else
     failed_count=$((failed_count + 1))
