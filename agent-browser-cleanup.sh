@@ -162,12 +162,14 @@ get_session_user_data_dir() {
 list_processes_with_user_data_dir() {
   local user_data_dir="$1"
   local needle="--user-data-dir=${user_data_dir}"
+  local pid
 
-  ps -axo pid=,command= | awk -v needle="$needle" '
-    index($0, needle) {
-      print $1
-    }
-  '
+  # pgrep excludes itself; the old ps|awk pipeline matched the awk process
+  # itself (its cmdline contains the needle), reporting a phantom count of 1.
+  for pid in $(pgrep -f -- "$needle" 2>/dev/null || true); do
+    [ "$pid" = "$$" ] && continue
+    printf '%s\n' "$pid"
+  done
 }
 
 count_processes_with_user_data_dir() {
@@ -586,6 +588,23 @@ for pid_file in "${session_pid_files[@]}"; do
     failed_count=$((failed_count + 1))
   fi
 done
+
+# Orphan tab-state files: a .target with no live .pid/.sock is dead residue.
+if [ "$PRUNE_STALE_FILES" = true ]; then
+  for target_file in "$SESSION_DIR"/*.target; do
+    [ -e "$target_file" ] || continue
+    orphan_name="$(basename "$target_file" .target)"
+    if [ ! -e "${SESSION_DIR}/${orphan_name}.pid" ] && [ ! -e "${SESSION_DIR}/${orphan_name}.sock" ]; then
+      if [ "$DRY_RUN" = true ]; then
+        log "DRY   would remove orphan $target_file"
+      else
+        rm -f "$target_file"
+        stale_files_removed=$((stale_files_removed + 1))
+        log "OK    removed orphan $target_file"
+      fi
+    fi
+  done
+fi
 
 if [ "$found_any" = false ]; then
   log "No agent-browser session pid files found in $SESSION_DIR"
