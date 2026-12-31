@@ -424,6 +424,24 @@ skipped_count=0
 already_gone_count=0
 failed_count=0
 
+# Orphan tab-state files: a .target with no live .pid/.sock is dead residue.
+# Runs before the no-pid-files exit below so orphans are pruned even with no sessions.
+if [ "$PRUNE_STALE_FILES" = true ]; then
+  for target_file in "$SESSION_DIR"/*.target; do
+    [ -e "$target_file" ] || continue
+    orphan_name="$(basename "$target_file" .target)"
+    if [ ! -e "${SESSION_DIR}/${orphan_name}.pid" ] && [ ! -e "${SESSION_DIR}/${orphan_name}.sock" ]; then
+      if [ "$DRY_RUN" = true ]; then
+        log "DRY   would remove orphan $target_file"
+      else
+        rm -f "$target_file"
+        stale_files_removed=$((stale_files_removed + 1))
+        log "OK    removed orphan $target_file"
+      fi
+    fi
+  done
+fi
+
 session_pid_files=("$SESSION_DIR"/*.pid)
 if [ ! -e "${session_pid_files[0]}" ]; then
   log "No agent-browser session pid files found in $SESSION_DIR"
@@ -588,23 +606,6 @@ for pid_file in "${session_pid_files[@]}"; do
     failed_count=$((failed_count + 1))
   fi
 done
-
-# Orphan tab-state files: a .target with no live .pid/.sock is dead residue.
-if [ "$PRUNE_STALE_FILES" = true ]; then
-  for target_file in "$SESSION_DIR"/*.target; do
-    [ -e "$target_file" ] || continue
-    orphan_name="$(basename "$target_file" .target)"
-    if [ ! -e "${SESSION_DIR}/${orphan_name}.pid" ] && [ ! -e "${SESSION_DIR}/${orphan_name}.sock" ]; then
-      if [ "$DRY_RUN" = true ]; then
-        log "DRY   would remove orphan $target_file"
-      else
-        rm -f "$target_file"
-        stale_files_removed=$((stale_files_removed + 1))
-        log "OK    removed orphan $target_file"
-      fi
-    fi
-  done
-fi
 
 if [ "$found_any" = false ]; then
   log "No agent-browser session pid files found in $SESSION_DIR"
