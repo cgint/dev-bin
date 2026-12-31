@@ -23,6 +23,7 @@ Safely clean up stale agent-browser sessions and their headless Chromium childre
 
 Default behavior:
 - inspect session *.pid files (runtime dir, e.g. $XDG_RUNTIME_DIR/agent-browser, falling back to ~/.agent-browser)
+- with --prune-stale-files, also sweep orphan session files (no .pid/.sock, older than the age threshold)
 - close sessions whose daemon process age is >= 60 minutes
 - skip the "default" session unless explicitly included
 - do not force-kill processes unless requested
@@ -32,7 +33,7 @@ Options:
   --minutes <n>        Age threshold in minutes (default: 60)
   --dry-run            Show what would be closed, but make no changes
   --include-default    Include the "default" session in cleanup
-  --prune-stale-files  Remove stale .pid/.sock files when the PID no longer exists
+  --prune-stale-files  Remove a session's files (.pid/.sock/.config/.engine/.stream/.target/.version) when its PID is gone or it is an orphan
   --force-kill         If close does not stop the daemon, send SIGTERM to the daemon PID
   --verbose            Show extra details
   -h, --help           Show this help
@@ -162,18 +163,35 @@ get_session_user_data_dir() {
 list_processes_with_user_data_dir() {
   local user_data_dir="$1"
   local needle="--user-data-dir=${user_data_dir}"
-  local pid
 
-  # pgrep excludes itself; the old ps|awk pipeline matched the awk process
-  # itself (its cmdline contains the needle), reporting a phantom count of 1.
-  for pid in $(pgrep -f -- "$needle" 2>/dev/null || true); do
-    [ "$pid" = "$$" ] && continue
-    # Skip shells whose cmdline merely mentions the needle (e.g. a test harness).
-    case "$(ps -o comm= -p "$pid" 2>/dev/null | tr -d ' ')" in
-      bash|sh|zsh|dash) continue ;;
-    esac
-    printf '%s\n' "$pid"
-  done
+  # Single ps|awk pass. The needle travels via the environment, never on
+  # awk's command line, so awk cannot self-match (the old phantom count of 1).
+  # Matching is literal and token-bounded: --user-data-dir=<dir> must be
+  # followed by whitespace/EOL, so /tmp/sess-1 never matches /tmp/sess-10.
+  # Only browser-ish processes are reported, so unrelated processes that
+  # merely mention the path (ssh, python, rg, ...) are never signalled.
+  NEEDLE="$needle" ps -axo pid=,comm=,command= 2>/dev/null | NEEDLE="$needle" awk '
+    BEGIN { n = ENVIRON["NEEDLE"] }
+    {
+      pid = $1; comm = $2; rest = ""
+      for (i = 3; i <= NF; i++) rest = rest (i > 3 ? " " : "") $i
+      sub(/^.*\//, "", comm); sub(/^-/, "", comm)
+      lc_comm = tolower(comm); lc_rest = tolower(rest)
+      if (lc_comm == "bash" || lc_comm == "sh" || lc_comm == "zsh" || lc_comm == "dash" || lc_comm == "fish") next
+      if (index(lc_comm, "chrome") || index(lc_comm, "chromium") || index(lc_comm, "headless-shell") || index(lc_comm, "agent-browser")) {
+        pos = index(rest, n)
+        while (pos > 0) {
+          before_ok = (pos == 1) || (substr(rest, pos - 1, 1) == " ")
+          after_pos = pos + length(n)
+          after_ok = (after_pos > length(rest)) || (substr(rest, after_pos, 1) == " ")
+          if (before_ok && after_ok) { print pid; break }
+          next_pos = index(substr(rest, pos + 1), n)
+          if (next_pos == 0) break
+          pos = pos + next_pos
+        }
+      }
+    }
+  ' || true
 }
 
 count_processes_with_user_data_dir() {
@@ -381,13 +399,21 @@ fi
 # Current agent-browser writes session state to the XDG runtime dir
 # (e.g. /run/user/<uid>/agent-browser), not ~/.agent-browser.
 if [ -z "$SESSION_DIR" ]; then
-  for candidate in "${XDG_RUNTIME_DIR:-}/agent-browser" "/run/user/$(id -u)/agent-browser" "${HOME}/.agent-browser"; do
-    if [ -n "$candidate" ] && [ -d "$candidate" ]; then
+  candidates=()
+  [ -n "${XDG_RUNTIME_DIR:-}" ] && candidates+=("${XDG_RUNTIME_DIR}/agent-browser")
+  candidates+=("/run/user/$(id -u)/agent-browser" "${HOME}/.agent-browser")
+  for candidate in "${candidates[@]}"; do
+    if [ -d "$candidate" ]; then
       SESSION_DIR="$candidate"
       break
     fi
   done
   SESSION_DIR="${SESSION_DIR:-${HOME}/.agent-browser}"
+  # If we fell back to /run/user/<uid> without XDG_RUNTIME_DIR set, export it
+  # so `agent-browser close` resolves the same socket dir we just found.
+  if [ -z "${XDG_RUNTIME_DIR:-}" ] && [ "$SESSION_DIR" = "/run/user/$(id -u)/agent-browser" ]; then
+    export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+  fi
 fi
 
 if [ ! -d "$SESSION_DIR" ]; then
@@ -396,15 +422,19 @@ if [ ! -d "$SESSION_DIR" ]; then
 fi
 
 # agent-browser is often installed via npm/bun, off the PATH of non-interactive shells.
-for candidate_bin_dir in "${HOME}/.npm-global/bin" "${HOME}/.bun/bin" "${HOME}/.local/bin"; do
-  if [ -x "${candidate_bin_dir}/agent-browser" ]; then
-    case ":${PATH}:" in
-      *":${candidate_bin_dir}:"*) ;;
-      *) PATH="${candidate_bin_dir}:${PATH}" ;;
-    esac
-  fi
-done
-export PATH
+# Only fall back when it is not already resolvable, and append so the caller's
+# PATH precedence is preserved.
+if ! command -v agent-browser >/dev/null 2>&1; then
+  for candidate_bin_dir in "${HOME}/.npm-global/bin" "${HOME}/.bun/bin" "${HOME}/.local/bin"; do
+    if [ -x "${candidate_bin_dir}/agent-browser" ]; then
+      case ":${PATH}:" in
+        *":${candidate_bin_dir}:"*) ;;
+        *) PATH="${PATH}:${candidate_bin_dir}" ;;
+      esac
+    fi
+  done
+  export PATH
+fi
 
 if ! command -v agent-browser >/dev/null 2>&1; then
   echo "agent-browser is not installed or not on PATH" >&2
@@ -427,31 +457,10 @@ stale_files_removed=0
 skipped_count=0
 already_gone_count=0
 failed_count=0
-
-# Orphan tab-state files: a .target with no live .pid/.sock is dead residue.
-# Runs before the no-pid-files exit below so orphans are pruned even with no sessions.
-if [ "$PRUNE_STALE_FILES" = true ]; then
-  for target_file in "$SESSION_DIR"/*.target; do
-    [ -e "$target_file" ] || continue
-    orphan_name="$(basename "$target_file" .target)"
-    if [ ! -e "${SESSION_DIR}/${orphan_name}.pid" ] && [ ! -e "${SESSION_DIR}/${orphan_name}.sock" ]; then
-      if [ "$DRY_RUN" = true ]; then
-        log "DRY   would remove orphan $target_file"
-      else
-        rm -f "$target_file"
-        stale_files_removed=$((stale_files_removed + 1))
-        log "OK    removed orphan $target_file"
-      fi
-    fi
-  done
-fi
+seen_orphans=""
 
 session_pid_files=("$SESSION_DIR"/*.pid)
-if [ ! -e "${session_pid_files[0]}" ]; then
-  log "No agent-browser session pid files found in $SESSION_DIR"
-  exit 0
-fi
-
+if [ -e "${session_pid_files[0]}" ]; then
 log "Scanning agent-browser sessions older than ${MINUTES} minutes in $SESSION_DIR"
 
 for pid_file in "${session_pid_files[@]}"; do
@@ -480,8 +489,7 @@ for pid_file in "${session_pid_files[@]}"; do
     already_gone_count=$((already_gone_count + 1))
     if [ "$PRUNE_STALE_FILES" = true ]; then
       if [ "$DRY_RUN" = true ]; then
-        log "DRY   would remove $pid_file"
-        [ -e "$sock_file" ] && log "DRY   would remove $sock_file"
+        log "DRY   would remove session files for $session_name"
       else
         remove_session_files "$session_name"
         stale_files_removed=$((stale_files_removed + 1))
@@ -491,8 +499,10 @@ for pid_file in "${session_pid_files[@]}"; do
     continue
   fi
 
-  command_line="$(ps -p "$pid" -o command= | awk '{$1=$1; print}')"
-  elapsed_raw="$(ps -p "$pid" -o etime= | tr -d '[:space:]')"
+  # Daemon may exit between the liveness check and these reads; do not let
+  # set -e/pipefail abort the whole run on that race.
+  command_line="$(ps -p "$pid" -o command= 2>/dev/null | awk '{$1=$1; print}' || true)"
+  elapsed_raw="$(ps -p "$pid" -o etime= 2>/dev/null | tr -d '[:space:]' || true)"
   if ! age_seconds="$(etime_to_seconds "$elapsed_raw")"; then
     log "WARN  $session_name: could not parse elapsed time '$elapsed_raw'"
     failed_count=$((failed_count + 1))
@@ -604,16 +614,52 @@ for pid_file in "${session_pid_files[@]}"; do
     log "OK    $session_name closed"
     closed_count=$((closed_count + 1))
     if [ "$PRUNE_STALE_FILES" = true ]; then
-      remove_session_files "$session_name"
+      if [ "$DRY_RUN" = true ]; then
+        log "DRY   would remove session files for $session_name"
+      else
+        remove_session_files "$session_name"
+        stale_files_removed=$((stale_files_removed + 1))
+        log "OK    removed session files for $session_name"
+      fi
     fi
   else
     failed_count=$((failed_count + 1))
   fi
 done
+fi
 
-if [ "$found_any" = false ]; then
-  log "No agent-browser session pid files found in $SESSION_DIR"
-  exit 0
+# Orphan session files: a basename with no live .pid/.sock is dead residue.
+# Age-guarded (at least one file older than MINUTES) so a session mid-startup
+# is never swept. Respects --include-default like the .pid loop.
+if [ "$PRUNE_STALE_FILES" = true ]; then
+  orphan_names=""
+  for orphan_file in "$SESSION_DIR"/*.{pid,sock,config,engine,stream,target,version}; do
+    [ -e "$orphan_file" ] || continue
+    orphan_base="$(basename "$orphan_file")"
+    orphan_names="${orphan_names:+$orphan_names }$orphan_base"
+  done
+  for orphan_base in $orphan_names; do
+    case " $seen_orphans " in
+      *" $orphan_base "*) continue ;;
+    esac
+    seen_orphans="${seen_orphans:+$seen_orphans }$orphan_base"
+    orphan_name="${orphan_base%.*}"
+    [ -e "${SESSION_DIR}/${orphan_name}.pid" ] && continue
+    [ -e "${SESSION_DIR}/${orphan_name}.sock" ] && continue
+    if [ "$orphan_name" = "default" ] && [ "$INCLUDE_DEFAULT" != true ]; then
+      continue
+    fi
+    if ! find "$SESSION_DIR" -maxdepth 1 -name "${orphan_name}.*" -mmin +"$MINUTES" -print -quit 2>/dev/null | grep -q .; then
+      continue
+    fi
+    if [ "$DRY_RUN" = true ]; then
+      log "DRY   would remove orphan session files for $orphan_name"
+    else
+      remove_session_files "$orphan_name"
+      stale_files_removed=$((stale_files_removed + 1))
+      log "OK    removed orphan session files for $orphan_name"
+    fi
+  done
 fi
 
 log
